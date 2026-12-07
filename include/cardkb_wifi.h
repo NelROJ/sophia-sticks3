@@ -400,7 +400,7 @@ input{width:100%;padding:10px;margin-top:6px;border-radius:6px;border:1px solid 
     }
 }
 
-// Fluxo principal de boot: 1) Casa -> 2) Celular (NelROJ) -> 3) Ultima externa -> 4) Seletor Hibrido
+// Fluxo principal de boot: 1) Casa -> 2) Celular -> 3) Ultima externa -> 4) Seletor Hibrido
 inline bool connectSmart(ConfigManager& cfgMgr, CardKB& kb, RenderFn renderScreen) {
     WiFi.mode(WIFI_STA);
     renderScreen("WI-FI", TFT_YELLOW, "Escaneando redes proximas...");
@@ -414,7 +414,7 @@ inline bool connectSmart(ConfigManager& cfgMgr, CardKB& kb, RenderFn renderScree
         if (tryConnect(cfgMgr.cfg.wifiSsid, cfgMgr.cfg.wifiPass)) return true;
     }
 
-    // 2. Fora de casa -> tenta primeiro a rede do celular (NelROJ)
+    // 2. Fora de casa -> tenta primeiro a rede do celular
     if (hasNetwork(nets, cfgMgr.cfg.mobileSsid)) {
         renderScreen("WI-FI CEL", TFT_YELLOW, "Fora de casa.\nConectando em:\n" + cfgMgr.cfg.mobileSsid);
         if (tryConnect(cfgMgr.cfg.mobileSsid, cfgMgr.cfg.mobilePass)) return true;

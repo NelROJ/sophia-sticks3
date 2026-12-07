@@ -447,7 +447,7 @@ void setup() {
 
     tools.begin();
 
-    // Conecta por prioridade: Casa -> Celular (NelROJ) -> Ultima rede -> Seletor Hibrido
+    // Conecta por prioridade: Casa -> Celular -> Ultima rede -> Seletor Hibrido
     SmartWifi::connectSmart(cfgMgr, cardKb, renderScreen);
 
     VoiceTTS::beep(1000, 220, cfgMgr.cfg.volume);
