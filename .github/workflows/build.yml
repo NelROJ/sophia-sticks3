@@ -1,0 +1,25 @@
+name: Build Sophia StickS3
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Instalar PlatformIO CLI
+        run: pip install -U platformio
+      - name: Compilar Firmware StickS3
+        run: pio run -e m5stack-sticks3
+      - name: Salvar Firmware Compilado
+        uses: actions/upload-artifact@v4
+        with:
+          name: sophia-sticks3-firmware
+          path: .pio/build/m5stack-sticks3/firmware.bin
