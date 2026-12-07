@@ -378,17 +378,32 @@ String askSophiaWithAudio(size_t recordedSamples) {
 }
 
 void updateAutoRotation() {
-    if (millis() - lastImuCheck < 600) return;
+    if (millis() - lastImuCheck < 400) return;
     lastImuCheck = millis();
 
     float ax, ay, az;
     if (M5.Imu.getAccelData(&ax, &ay, &az)) {
-        uint8_t desired = (fabs(ax) > fabs(ay) + 0.35f) ? 1 : 0;
+        // Mantem a orientacao atual enquanto o StickS3 estiver deitado na mesa
+        if (fabs(az) > 0.85f) return;
+
+        uint8_t desired = currentRotation;
+
+        if (fabs(ax) > fabs(ay) + 0.35f) {
+            // Paisagem: direita (1) ou esquerda (3) conforme o lado inclinado
+            // Se ficar de cabeca para baixo, inverta os numeros 1 e 3 abaixo
+            desired = (ax > 0.0f) ? 1 : 3;
+        } else if (fabs(ay) > fabs(ax) + 0.35f) {
+            // Retrato (em pe). Apague este bloco else-if se quiser apenas horizontal
+            desired = 0;
+        }
+
         if (desired != currentRotation) {
             currentRotation = desired;
             M5.Display.setRotation(currentRotation);
             scrollOffset = 0;
             renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
+            Serial.printf("[IMU] rot=%u | ax=%.2f ay=%.2f az=%.2f\n",
+                          currentRotation, ax, ay, az);
         }
     }
 }
