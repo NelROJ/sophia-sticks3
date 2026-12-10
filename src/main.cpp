@@ -25,7 +25,8 @@ CardKB cardKb;
 int16_t* audioPcmBuffer = nullptr;
 String lastDisplayText  = "Pronta para ajudar.\nSegure KEY1 para falar.\nKEY2 rola | 2x voz ON/OFF.";
 String lastContextReply = "";
-int scrollOffset = 0;
+String kbPrompt         = "";
+int scrollOffset        = 0;
 uint8_t currentRotation = 0;
 unsigned long lastImuCheck = 0;
 
@@ -191,40 +192,7 @@ String executeToolCall(const String& fnName, JsonObject args) {
     return "Ferramenta desconhecida: " + fnName;
 }
 
-String askSophiaWithAudio(size_t recordedSamples) {
-    // Reamostra 16 kHz -> 8 kHz na RAM: reduz o tamanho do upload pela metade
-    const size_t   dsSamples = recordedSamples / 2;
-    if (dsSamples == 0) return "Erro: audio muito curto.";
-
-    const uint32_t pcmBytes  = dsSamples * sizeof(int16_t);
-    const size_t   wavBytes  = WAV_HEADER_SIZE + pcmBytes;
-
-    uint8_t* wavBuf = (uint8_t*)ps_malloc(wavBytes);
-    if (!wavBuf) return "Erro: sem memoria PSRAM para WAV.";
-
-    writeWavHeader(wavBuf, pcmBytes, SAMPLE_RATE / 2);
-    int16_t* dstPcm = reinterpret_cast<int16_t*>(wavBuf + WAV_HEADER_SIZE);
-    for (size_t i = 0; i < dsSamples; i++) {
-        dstPcm[i] = (int16_t)(((int32_t)audioPcmBuffer[i * 2] + audioPcmBuffer[i * 2 + 1]) / 2);
-    }
-
-    size_t b64Max = ((wavBytes + 2) / 3) * 4 + 1;
-    char* b64Buf = (char*)ps_malloc(b64Max);
-    if (!b64Buf) { free(wavBuf); return "Erro: sem memoria PSRAM para Base64."; }
-
-    size_t b64Len = 0;
-    int b64Rc = mbedtls_base64_encode((unsigned char*)b64Buf, b64Max, &b64Len, wavBuf, wavBytes);
-    free(wavBuf);
-
-    if (b64Rc != 0 || b64Len == 0) {
-        free(b64Buf);
-        return "Erro ao codificar audio em Base64 (rc=" + String(b64Rc) + ").";
-    }
-    b64Buf[b64Len] = '\0';
-
-    PsramAllocator allocator;
-    JsonDocument reqDoc(&allocator);
-
+String buildSystemPrompt() {
     String sysPrompt =
         "Voce e Sophia, assistente pessoal sabia, prudente, clara e elegante rodando em um "
         "M5Stack StickS3. Responda sempre em portugues do Brasil, em texto simples sem asteriscos "
@@ -236,48 +204,10 @@ String askSophiaWithAudio(size_t recordedSamples) {
     if (!lastContextReply.isEmpty()) {
         sysPrompt += " Resumo da sua ultima resposta: " + lastContextReply;
     }
+    return sysPrompt;
+}
 
-    reqDoc["systemInstruction"]["parts"][0]["text"] = sysPrompt;
-    reqDoc["generationConfig"]["maxOutputTokens"] = 110;
-    attachToolsDeclaration(reqDoc);
-
-    const char* kAudioPlaceholder = "__SOPHIA_AUDIO_B64__";
-    reqDoc["contents"][0]["role"] = "user";
-    JsonArray parts = reqDoc["contents"][0]["parts"].to<JsonArray>();
-    parts[0]["text"] = "Atenda ao pedido falado neste audio.";
-    parts[1]["inlineData"]["mimeType"] = "audio/wav";
-    parts[1]["inlineData"]["data"] = kAudioPlaceholder;
-
-    String jsonSkeleton;
-    serializeJson(reqDoc, jsonSkeleton);
-    reqDoc.clear();
-
-    int phPos = jsonSkeleton.indexOf(kAudioPlaceholder);
-    if (phPos < 0) {
-        free(b64Buf);
-        return "Erro interno ao montar JSON do audio.";
-    }
-
-    size_t phLen      = strlen(kAudioPlaceholder);
-    size_t prefixLen  = (size_t)phPos;
-    size_t suffixLen  = jsonSkeleton.length() - (prefixLen + phLen);
-    size_t payloadLen = prefixLen + b64Len + suffixLen;
-
-    char* payloadBuf = (char*)ps_malloc(payloadLen + 1);
-    if (!payloadBuf) {
-        free(b64Buf);
-        return "Erro: sem memoria PSRAM para payload JSON.";
-    }
-
-    memcpy(payloadBuf, jsonSkeleton.c_str(), prefixLen);
-    memcpy(payloadBuf + prefixLen, b64Buf, b64Len);
-    memcpy(payloadBuf + prefixLen + b64Len, jsonSkeleton.c_str() + prefixLen + phLen, suffixLen);
-    payloadBuf[payloadLen] = '\0';
-    free(b64Buf);
-
-    Serial.printf("[AUDIO] 8kHz=%u smp | wav=%u B | payload=%u B\n",
-                  (unsigned)dsSamples, (unsigned)wavBytes, (unsigned)payloadLen);
-
+String sendGeminiPayload(const uint8_t* payloadBuf, size_t payloadLen) {
     String cleanModel = cfgMgr.cfg.geminiModel;
     cleanModel.trim();
     cleanModel.replace(" ", "");
@@ -293,6 +223,7 @@ String askSophiaWithAudio(size_t recordedSamples) {
     client.setInsecure();
     client.setNoDelay(true);
 
+    PsramAllocator allocator;
     String reply = "Erro: nao consegui conectar a API.";
     constexpr int MAX_ATTEMPTS = 3;
 
@@ -312,7 +243,7 @@ String askSophiaWithAudio(size_t recordedSamples) {
         https.addHeader("x-goog-api-key", cleanKey);
         https.addHeader("Connection", "close");
         https.setTimeout(25000);
-        int code = https.POST((uint8_t*)payloadBuf, payloadLen);
+        int code = https.POST(const_cast<uint8_t*>(payloadBuf), payloadLen);
 
         if (code == HTTP_CODE_OK) {
             JsonDocument resDoc(&allocator);
@@ -372,9 +303,207 @@ String askSophiaWithAudio(size_t recordedSamples) {
         break;
     }
 
-    free(payloadBuf);
     lastContextReply = reply.substring(0, 220);
     return reply;
+}
+
+String askSophiaWithAudio(size_t recordedSamples) {
+    // Reamostra 16 kHz -> 8 kHz na RAM: reduz o tamanho do upload pela metade
+    const size_t   dsSamples = recordedSamples / 2;
+    if (dsSamples == 0) return "Erro: audio muito curto.";
+
+    const uint32_t pcmBytes  = dsSamples * sizeof(int16_t);
+    const size_t   wavBytes  = WAV_HEADER_SIZE + pcmBytes;
+
+    uint8_t* wavBuf = (uint8_t*)ps_malloc(wavBytes);
+    if (!wavBuf) return "Erro: sem memoria PSRAM para WAV.";
+
+    writeWavHeader(wavBuf, pcmBytes, SAMPLE_RATE / 2);
+    int16_t* dstPcm = reinterpret_cast<int16_t*>(wavBuf + WAV_HEADER_SIZE);
+    for (size_t i = 0; i < dsSamples; i++) {
+        dstPcm[i] = (int16_t)(((int32_t)audioPcmBuffer[i * 2] + audioPcmBuffer[i * 2 + 1]) / 2);
+    }
+
+    size_t b64Max = ((wavBytes + 2) / 3) * 4 + 1;
+    char* b64Buf = (char*)ps_malloc(b64Max);
+    if (!b64Buf) { free(wavBuf); return "Erro: sem memoria PSRAM para Base64."; }
+
+    size_t b64Len = 0;
+    int b64Rc = mbedtls_base64_encode((unsigned char*)b64Buf, b64Max, &b64Len, wavBuf, wavBytes);
+    free(wavBuf);
+
+    if (b64Rc != 0 || b64Len == 0) {
+        free(b64Buf);
+        return "Erro ao codificar audio em Base64 (rc=" + String(b64Rc) + ").";
+    }
+    b64Buf[b64Len] = '\0';
+
+    PsramAllocator allocator;
+    JsonDocument reqDoc(&allocator);
+
+    reqDoc["systemInstruction"]["parts"][0]["text"] = buildSystemPrompt();
+    reqDoc["generationConfig"]["maxOutputTokens"] = 110;
+    attachToolsDeclaration(reqDoc);
+
+    const char* kAudioPlaceholder = "__SOPHIA_AUDIO_B64__";
+    reqDoc["contents"][0]["role"] = "user";
+    JsonArray parts = reqDoc["contents"][0]["parts"].to<JsonArray>();
+    parts[0]["text"] = "Atenda ao pedido falado neste audio.";
+    parts[1]["inlineData"]["mimeType"] = "audio/wav";
+    parts[1]["inlineData"]["data"] = kAudioPlaceholder;
+
+    String jsonSkeleton;
+    serializeJson(reqDoc, jsonSkeleton);
+    reqDoc.clear();
+
+    int phPos = jsonSkeleton.indexOf(kAudioPlaceholder);
+    if (phPos < 0) {
+        free(b64Buf);
+        return "Erro interno ao montar JSON do audio.";
+    }
+
+    size_t phLen      = strlen(kAudioPlaceholder);
+    size_t prefixLen  = (size_t)phPos;
+    size_t suffixLen  = jsonSkeleton.length() - (prefixLen + phLen);
+    size_t payloadLen = prefixLen + b64Len + suffixLen;
+
+    char* payloadBuf = (char*)ps_malloc(payloadLen + 1);
+    if (!payloadBuf) {
+        free(b64Buf);
+        return "Erro: sem memoria PSRAM para payload JSON.";
+    }
+
+    memcpy(payloadBuf, jsonSkeleton.c_str(), prefixLen);
+    memcpy(payloadBuf + prefixLen, b64Buf, b64Len);
+    memcpy(payloadBuf + prefixLen + b64Len, jsonSkeleton.c_str() + prefixLen + phLen, suffixLen);
+    payloadBuf[payloadLen] = '\0';
+    free(b64Buf);
+
+    Serial.printf("[AUDIO] 8kHz=%u smp | wav=%u B | payload=%u B\n",
+                  (unsigned)dsSamples, (unsigned)wavBytes, (unsigned)payloadLen);
+
+    String reply = sendGeminiPayload(reinterpret_cast<const uint8_t*>(payloadBuf), payloadLen);
+    free(payloadBuf);
+    return reply;
+}
+
+String askGeminiText(const String& userPrompt) {
+    if (WiFi.status() != WL_CONNECTED) return "Erro: sem conexao Wi-Fi.";
+    if (cfgMgr.cfg.geminiKey.isEmpty()) return "Erro: chave Gemini nao configurada.";
+
+    PsramAllocator allocator;
+    JsonDocument reqDoc(&allocator);
+
+    reqDoc["systemInstruction"]["parts"][0]["text"] = buildSystemPrompt();
+    reqDoc["generationConfig"]["maxOutputTokens"] = 110;
+    attachToolsDeclaration(reqDoc);
+
+    reqDoc["contents"][0]["role"] = "user";
+    reqDoc["contents"][0]["parts"][0]["text"] = userPrompt;
+
+    String payload;
+    serializeJson(reqDoc, payload);
+    reqDoc.clear();
+
+    Serial.printf("[KB-CHAT] prompt=%u B | payload=%u B\n",
+                  (unsigned)userPrompt.length(), (unsigned)payload.length());
+
+    return sendGeminiPayload(reinterpret_cast<const uint8_t*>(payload.c_str()), payload.length());
+}
+
+void presentSophiaReply(const String& reply, uint32_t chatMs) {
+    lastDisplayText = reply;
+    scrollOffset = 0;
+    renderScreen("SOPHIA", TFT_GREEN, lastDisplayText);
+
+    uint32_t ttsMs = 0;
+    if (cfgMgr.cfg.voiceEnabled && !lastDisplayText.startsWith("Erro")) {
+        renderScreen("FALANDO", TFT_CYAN, lastDisplayText);
+        uint32_t tTts = millis();
+        String ttsErr;
+        if (!VoiceTTS::speak(lastDisplayText, cfgMgr.cfg, ttsErr) && !ttsErr.isEmpty()) {
+            Serial.println("[TTS] Falha: " + ttsErr);
+            renderScreen(ttsErr, TFT_YELLOW, lastDisplayText);
+        } else {
+            renderScreen("SOPHIA", TFT_GREEN, lastDisplayText);
+        }
+        ttsMs = millis() - tTts;
+    }
+
+    Serial.printf("[TIMING] Chat=%lu ms | TTS=%lu ms | Total=%lu ms\n",
+                  (unsigned long)chatMs, (unsigned long)ttsMs,
+                  (unsigned long)(chatMs + ttsMs));
+}
+
+void handleCardKbInput() {
+    uint8_t kbKey = cardKb.readKey();
+    if (kbKey == 0) return;
+
+    // 1) Sem texto em digitacao: mantem atalhos de Wi-Fi e rolagem
+    if (kbPrompt.isEmpty()) {
+        if (kbKey == CardKB::KEY_ESC) {
+            SmartWifi::runHybridSelector(cfgMgr, cardKb, renderScreen);
+            lastDisplayText = "Conectada em:\n" + WiFi.SSID() + "\nSegure KEY1 ou digite no CardKB.";
+            scrollOffset = 0;
+            renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
+            return;
+        }
+        if (kbKey == CardKB::KEY_DOWN) {
+            scrollOffset += 48;
+            if (scrollOffset > 384) scrollOffset = 0;
+            renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
+            return;
+        }
+        if (kbKey == CardKB::KEY_UP) {
+            scrollOffset = (scrollOffset >= 48) ? (scrollOffset - 48) : 0;
+            renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
+            return;
+        }
+    }
+
+    // 2) Cancelar digitacao com Esc
+    if (kbKey == CardKB::KEY_ESC) {
+        kbPrompt = "";
+        scrollOffset = 0;
+        renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
+        return;
+    }
+
+    // 3) Apagar caractere com Backspace (0x08)
+    if (kbKey == 0x08) {
+        if (!kbPrompt.isEmpty()) {
+            kbPrompt.remove(kbPrompt.length() - 1);
+            scrollOffset = 0;
+            if (kbPrompt.isEmpty()) {
+                renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
+            } else {
+                renderScreen("PERGUNTA", TFT_YELLOW, kbPrompt + "_");
+            }
+        }
+        return;
+    }
+
+    // 4) Enviar pergunta com Enter (0x0D)
+    if (kbKey == 0x0D && !kbPrompt.isEmpty()) {
+        String pergunta = kbPrompt;
+        kbPrompt = "";
+        scrollOffset = 0;
+
+        renderScreen("PENSANDO", TFT_ORANGE, pergunta);
+        if (cfgMgr.cfg.voiceEnabled) VoiceTTS::warmUpSpeaker();
+
+        uint32_t tChat = millis();
+        String resposta = askGeminiText(pergunta);
+        presentSophiaReply(resposta, millis() - tChat);
+        return;
+    }
+
+    // 5) Caracteres ASCII imprimiveis (espaco ate ~)
+    if (kbKey >= 0x20 && kbKey <= 0x7E && kbPrompt.length() < 200) {
+        kbPrompt += (char)kbKey;
+        scrollOffset = 0;
+        renderScreen("PERGUNTA", TFT_YELLOW, kbPrompt + "_");
+    }
 }
 
 void updateAutoRotation() {
@@ -390,10 +519,9 @@ void updateAutoRotation() {
 
         if (fabs(ax) > fabs(ay) + 0.35f) {
             // Paisagem: direita (1) ou esquerda (3) conforme o lado inclinado
-            // Se ficar de cabeca para baixo, inverta os numeros 1 e 3 abaixo
             desired = (ax > 0.0f) ? 1 : 3;
         } else if (fabs(ay) > fabs(ax) + 0.35f) {
-            // Retrato (em pe). Apague este bloco else-if se quiser apenas horizontal
+            // Retrato (em pe)
             desired = 0;
         }
 
@@ -401,7 +529,11 @@ void updateAutoRotation() {
             currentRotation = desired;
             M5.Display.setRotation(currentRotation);
             scrollOffset = 0;
-            renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
+            if (kbPrompt.isEmpty()) {
+                renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
+            } else {
+                renderScreen("PERGUNTA", TFT_YELLOW, kbPrompt + "_");
+            }
             Serial.printf("[IMU] rot=%u | ax=%.2f ay=%.2f az=%.2f\n",
                           currentRotation, ax, ay, az);
         }
@@ -456,29 +588,14 @@ void setup() {
 
     lastDisplayText = "Conectada em:\n" + WiFi.SSID() +
                       "\nSegure KEY1 para falar.\n" +
-                      (cardKb.isPresent() ? "CardKB pronto (Esc=Wi-Fi)." : "2x KEY2 voz ON/OFF.");
+                      (cardKb.isPresent() ? "CardKB: digite ou Esc=Wi-Fi." : "2x KEY2 voz ON/OFF.");
     renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
 }
 
 void loop() {
     M5.update();
     updateAutoRotation();
-
-    // Atalhos do Unit CardKB v1.1 quando plugado na porta Grove
-    uint8_t kbKey = cardKb.readKey();
-    if (kbKey == CardKB::KEY_ESC) {
-        SmartWifi::runHybridSelector(cfgMgr, cardKb, renderScreen);
-        lastDisplayText = "Conectada em:\n" + WiFi.SSID() + "\nSegure KEY1 para falar.";
-        scrollOffset = 0;
-        renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
-    } else if (kbKey == CardKB::KEY_DOWN) {
-        scrollOffset += 48;
-        if (scrollOffset > 384) scrollOffset = 0;
-        renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
-    } else if (kbKey == CardKB::KEY_UP) {
-        scrollOffset = (scrollOffset >= 48) ? (scrollOffset - 48) : 0;
-        renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
-    }
+    handleCardKbInput();
 
     // Reconexao inteligente se o Wi-Fi cair durante o uso
     if (WiFi.status() != WL_CONNECTED) {
@@ -488,6 +605,7 @@ void loop() {
 
     // KEY1 (G11): Segurar para gravar e falar com a Sophia
     if (M5.BtnA.wasPressed()) {
+        kbPrompt = "";
         scrollOffset = 0;
         renderScreen("OUVINDO", TFT_RED, "Fale agora e solte KEY1 ao terminar...");
 
@@ -509,26 +627,8 @@ void loop() {
             if (cfgMgr.cfg.voiceEnabled) VoiceTTS::warmUpSpeaker();
 
             uint32_t tChat = millis();
-            lastDisplayText = askSophiaWithAudio(totalSamples);
-            uint32_t chatMs = millis() - tChat;
-            renderScreen("SOPHIA", TFT_GREEN, lastDisplayText);
-
-            uint32_t ttsMs = 0;
-            if (cfgMgr.cfg.voiceEnabled && !lastDisplayText.startsWith("Erro")) {
-                renderScreen("FALANDO", TFT_CYAN, lastDisplayText);
-                uint32_t tTts = millis();
-                String ttsErr;
-                if (!VoiceTTS::speak(lastDisplayText, cfgMgr.cfg, ttsErr) && !ttsErr.isEmpty()) {
-                    Serial.println("[TTS] Falha: " + ttsErr);
-                    renderScreen(ttsErr, TFT_YELLOW, lastDisplayText);
-                } else {
-                    renderScreen("SOPHIA", TFT_GREEN, lastDisplayText);
-                }
-                ttsMs = millis() - tTts;
-            }
-            Serial.printf("[TIMING] Chat=%lu ms | TTS=%lu ms | Total=%lu ms\n",
-                          (unsigned long)chatMs, (unsigned long)ttsMs,
-                          (unsigned long)(chatMs + ttsMs));
+            String resposta = askSophiaWithAudio(totalSamples);
+            presentSophiaReply(resposta, millis() - tChat);
         } else {
             renderScreen("SOPHIA", TFT_CYAN, lastDisplayText);
         }
